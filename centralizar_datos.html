@@ -140,7 +140,7 @@ body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
 // CONFIGURACION GLOBAL
 // =============================================================================
 const GOOGLE_CLIENT_ID = "950842522264-drkmot5s3h7t8718b9trvac05dv3qu83.apps.googleusercontent.com";
-const BUILD_TIMESTAMP = "2026-10-26T14:00:00-03:00";
+const BUILD_TIMESTAMP = "2026-11-30T12:00:00-03:00";
 
 const SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
@@ -741,6 +741,7 @@ let __lastApiCallTs = 0;
 
 const RETRY_DELAY_FIJO_MS = 5000;
 const RETRY_MAX_REINTENTOS = 3;
+const ERRORES_REINTENTOS = 3; // reintentos por sheet con error de lectura (batch final de errores)
 const RETRY_MAX_CICLOS_401 = 3;
 const FETCH_TIMEOUT_MS = 90 * 1000;
 const LLAMADAS_POR_ARCHIVO = 2;
@@ -1813,20 +1814,32 @@ async function leerValoresHoja(spreadsheetId, rango) {
   return data.values || [];
 }
 
+// Hoja "vacia" = ninguna celda con contenido (p.ej. creada por error por un sostenedor).
+// Un formulario con etiquetas pero sin respuestas NO es vacio (sigue produciendo fila Pendiente).
+function hojaEstaVacia(allValues) {
+  if (!allValues || allValues.length === 0) return true;
+  for (const row of allValues) {
+    for (const celda of row) {
+      if (String(celda || '').trim() !== '') return false;
+    }
+  }
+  return true;
+}
+
 async function obtenerHojasDelSheet(spreadsheetId) {
   const data = await apiFetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties`);
   const hojas = (data.sheets || []).map(s => s.properties).filter(p => p && p.title);
-  const result = { original: null, observaciones: [] };
+  const result = { originales: [], observaciones: [] };
   for (const hoja of hojas) {
     const t = normalizarTituloHoja(hoja.title);
     if (t.includes('observacion') || t.includes('observaciones') || hoja.title.includes('📝')) {
       result.observaciones.push(hoja);
     } else if (!hoja.title.includes('🔒') && !t.includes('solo lectura') && !hoja.title.includes('banner')) {
-      result.original = hoja;
+      result.originales.push(hoja);
     }
   }
-  if (!result.original && hojas.length > 0) {
-    result.original = hojas[0];
+  if (result.originales.length === 0 && hojas.length > 0) {
+    result.originales.push(hojas[0]);
   }
   return result;
 }
@@ -2130,49 +2143,65 @@ async function extraerDatosInforme(spreadsheetId, hojaNombre = null, carpetaNomb
   try {
     diagnostico.archivo = nombreArchivo || spreadsheetId;
     const resultados = [];
+    const hojasVacias = [];
 
     if (hojaNombre) {
       const allValues = await leerValoresHoja(spreadsheetId, hojaNombre);
       diagnostico.hojas_total = 1;
-      diagnostico.hojas_procesadas = 1;
-      diagnostico.hoja_original = hojaNombre;
-      const datos = extraerDatosDeHoja(spreadsheetId, hojaNombre, allValues, 0, carpetaNombre, nombreArchivo);
-      if (datos) resultados.push(datos);
-      else diagnostico.hojas_omitidas_aprobado++;
+      if (hojaEstaVacia(allValues)) {
+        hojasVacias.push(hojaNombre);
+      } else {
+        diagnostico.hojas_procesadas = 1;
+        diagnostico.hoja_original = hojaNombre;
+        const datos = extraerDatosDeHoja(spreadsheetId, hojaNombre, allValues, 0, carpetaNombre, nombreArchivo);
+        if (datos) resultados.push(datos);
+        else diagnostico.hojas_omitidas_aprobado++;
+      }
     } else {
       const hojasClasificadas = await obtenerHojasDelSheet(spreadsheetId);
-      const hojaOriginal = hojasClasificadas.original;
+      const hojasCandidatas = hojasClasificadas.originales;
       const hojasObs = hojasClasificadas.observaciones;
-      diagnostico.hoja_original = hojaOriginal ? hojaOriginal.title : '';
+      diagnostico.hoja_original = hojasCandidatas.length > 0 ? hojasCandidatas[0].title : '';
       diagnostico.hojas_observaciones = hojasObs.length;
-      diagnostico.hojas_total = 1 + hojasObs.length + (hojaOriginal ? 0 : 0);
+      diagnostico.hojas_total = hojasCandidatas.length + hojasObs.length;
 
-      if (hojaOriginal) {
+      // Se leen todas las hojas candidatas: las vacias se omiten y quedan registradas como
+      // WARNING (trazabilidad en el maestro); las hojas con datos se procesan normalmente.
+      const procesarHoja = async (hoja, numObs) => {
+        const allVals = await leerValoresHoja(spreadsheetId, hoja.title);
+        if (hojaEstaVacia(allVals)) {
+          hojasVacias.push(hoja.title);
+          return;
+        }
         diagnostico.hojas_procesadas++;
-        const allOrig = await leerValoresHoja(spreadsheetId, hojaOriginal.title);
-        const datosOrig = extraerDatosDeHoja(spreadsheetId, hojaOriginal.title, allOrig, 0, carpetaNombre, nombreArchivo);
-        if (datosOrig) resultados.push(datosOrig);
+        const datosHoja = extraerDatosDeHoja(spreadsheetId, hoja.title, allVals, numObs, carpetaNombre, nombreArchivo);
+        if (datosHoja) resultados.push(datosHoja);
         else diagnostico.hojas_omitidas_aprobado++;
+      };
+
+      for (const hoja of hojasCandidatas) {
+        await procesarHoja(hoja, 0);
       }
 
       for (let i = 0; i < hojasObs.length; i++) {
-        diagnostico.hojas_procesadas++;
-        const allObs = await leerValoresHoja(spreadsheetId, hojasObs[i].title);
-        const datosObs = extraerDatosDeHoja(spreadsheetId, hojasObs[i].title, allObs, i + 1, carpetaNombre, nombreArchivo);
-        if (datosObs) resultados.push(datosObs);
-        else diagnostico.hojas_omitidas_aprobado++;
+        await procesarHoja(hojasObs[i], i + 1);
       }
     }
 
     const idConvenioArchivo = extraerIdConvenioDeNombreArchivo(nombreArchivo || spreadsheetId);
     for (const r of resultados) r.id_convenio_archivo = idConvenioArchivo;
 
+    if (hojasVacias.length > 0 && resultados.length > 0) {
+      resultados[0].hojas_vacias = hojasVacias;
+    }
+
     diagnostico.registros_extraidos = resultados.length;
     diagnostico.registros_error = resultados.filter(d => d.tiene_error).length;
 
     if (resultados.length === 0) {
       diagnostico.omitido = true;
-      if (diagnostico.hojas_procesadas === 0) diagnostico.causa_omision = 'No se detectaron hojas procesables';
+      if (hojasVacias.length > 0 && diagnostico.hojas_procesadas === 0) diagnostico.causa_omision = `Todas las hojas estan vacias: ${hojasVacias.join(', ')}`;
+      else if (diagnostico.hojas_procesadas === 0) diagnostico.causa_omision = 'No se detectaron hojas procesables';
       else if (diagnostico.hojas_omitidas_aprobado === diagnostico.hojas_procesadas) diagnostico.causa_omision = 'Todas las hojas estan en estado APROBADO';
       else diagnostico.causa_omision = 'No se extrajeron registros validos';
     }
@@ -2335,7 +2364,9 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
     } else {
       datosAProcesar.push(datos);
     }
-    if (verificacion.estado) {
+    if (datos.tiene_error) {
+      // Fila de error de lectura: no registra transicion de estado (no se pudieron leer datos)
+    } else if (verificacion.estado) {
       const estadoPrevioNorm = String(verificacion.estado).trim();
       const estaEnviadoC = !!datos.esta_enviado;
       const tieneDatosC = !!datos.tiene_datos_encuesta;
@@ -2372,7 +2403,7 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
     const datos = datosAProcesar[i];
     const estaEnviado = datos.esta_enviado || false;
     const tieneDatos = datos.tiene_datos_encuesta || false;
-    const estado = estaEnviado ? 'Enviado' : (tieneDatos ? 'Llenado' : 'Pendiente');
+    const estado = datos.tiene_error ? 'Error' : (estaEnviado ? 'Enviado' : (tieneDatos ? 'Llenado' : 'Pendiente'));
     const numObs = datos.numero_observacion || 0;
     const formulario = datos.formulario || {};
 
@@ -2388,7 +2419,7 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
       else if (col === 'URL_Sheet') fila.push(datos.spreadsheet_url || '');
       else if (col === 'Hoja_Origen') fila.push(datos.hoja || '');
       else if (col === 'Numero_Observacion') fila.push(String(numObs));
-      else if (col === 'Fila_Valida') fila.push('valid');
+      else if (col === 'Fila_Valida') fila.push(datos.tiene_error ? 'not valid' : 'valid');
       else if (col === 'Estado_Registro') fila.push(estado);
       else if (col === 'Observaciones_Sistema') {
         const notas = [];
@@ -2397,6 +2428,8 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
           const fechaEnv = datos.fecha_envio_detectada || '';
           notas.push(fechaEnv ? `Enviado el ${fechaEnv}` : 'Enviado');
         }
+        if (datos.tiene_error) notas.push(`ERROR en lectura: ${String(datos.mensaje_error || '').slice(0, 150)}`);
+        if (datos.hojas_vacias && datos.hojas_vacias.length > 0) notas.push(`WARNING: Hoja(s) vacía(s): ${datos.hojas_vacias.join(', ')}`);
         fila.push(notas.join(' | '));
       } else if (col === 'Version') fila.push('1');
       else fila.push(formulario[col] || '');
@@ -2443,9 +2476,10 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
     );
     const enviados = datosAProcesar.filter(d => d.esta_enviado).length;
     const llenados = datosAProcesar.filter(d => d.tiene_datos_encuesta && !d.esta_enviado).length;
-    const pendientes = datosAProcesar.filter(d => !d.tiene_datos_encuesta && !d.esta_enviado).length;
+    const pendientes = datosAProcesar.filter(d => !d.tiene_datos_encuesta && !d.esta_enviado && !d.tiene_error).length;
+    const conError = datosAProcesar.filter(d => d.tiene_error).length;
     print(`✅ ${filasNuevas.length} registros agregados al maestro (${encabezadosMaestro.length} columnas)`);
-    print(`   📨 Enviados: ${enviados} | ✏️ Llenados: ${llenados} | ⏳ Pendientes: ${pendientes}`);
+    print(`   📨 Enviados: ${enviados} | ✏️ Llenados: ${llenados} | ⏳ Pendientes: ${pendientes}` + (conError > 0 ? ` | ❌ Errores (filas inválidas): ${conError}` : ''));
 
     // Registrar transiciones de estado en hoja compacta (1 fila por cambio detectado)
     if (transicionesDetectadas.length > 0) {
@@ -2491,8 +2525,9 @@ async function agregarDatosAMaestro(spreadsheetId, datosList) {
       }
     }
 
-    // Batch: "Observado" markings + invalidate old valid rows (except APROBADO)
-    const idsConvenioAProcesar = [...new Set(datosAProcesar.map(d => d.id_convenio_archivo).filter(Boolean))];
+    // Batch: "Observado" markings + invalidate old valid rows (except APROBADO).
+    // Los convenios con fila de error (lectura fallida) se excluyen: su fila previa queda 'valid'.
+    const idsConvenioAProcesar = [...new Set(datosAProcesar.filter(d => !d.tiene_error).map(d => d.id_convenio_archivo).filter(Boolean))];
     const batchActualizaciones = [];
     const idxId = obtenerIndiceColumna(encabezadosMaestro, 'ID_Convenio_Archivo');
     const idxFilaValida = obtenerIndiceColumna(encabezadosMaestro, 'Fila_Valida');
@@ -3112,6 +3147,7 @@ async function ejecutarLecturaSheets() {
     const total = listToProcess.length;
     let todosLosDatos = [];
     const datosBatch = [];
+    const erroresPendientes = [];
     let batchContador = 0;
     let totalAgregadosBatches = 0;
     let saltadosPorRegion = 0;
@@ -3152,15 +3188,24 @@ async function ejecutarLecturaSheets() {
 
         const logItems = [];
         for (const datos of datosLista) {
+          if (datos.tiene_error) {
+            // Error de lectura: no entra al batch normal; queda pendiente para el batch de
+            // reintentos al final de la corrida (la fila vigente previa no se invalida).
+            erroresPendientes.push({ sheetId: idSheet, nombre: nombreSheet, carpeta: carpetaNombre, idxAbsoluto, datos });
+            logItems.push(`Error de lectura (REX: ${(datos.formulario || {}).Convenio_REX || '?'}) — pendiente de reintento al final`);
+            continue;
+          }
           todosLosDatos.push(datos);
           datosBatch.push(datos);
           if (batchInicioAbsoluto === null) batchInicioAbsoluto = idxAbsoluto;
-          if (datos.tiene_error) logItems.push(`Error (REX: ${(datos.formulario || {}).Convenio_REX || '?'})`);
-          else if (datos.esta_enviado) logItems.push('Enviado');
+          if (datos.esta_enviado) logItems.push('Enviado');
           else if (datos.tiene_datos_encuesta) logItems.push(`${(datos.proyectos_evaluados || []).length} proyectos`);
           else logItems.push('Pendiente');
         }
         if (diag.omitido) logItems.push(`OMITIDO: ${diag.causa_omision}`);
+        if (datosLista.length > 0 && datosLista[0].hojas_vacias) {
+          logItems.push(`WARNING: Hoja(s) vacía(s) omitida(s): ${datosLista[0].hojas_vacias.join(', ')}`);
+        }
         if (logItems.length) print(`   ✅ #${idxAbsoluto} ${logItems.join(' | ')}`);
 
         for (const datos of datosLista) {
@@ -3217,6 +3262,62 @@ async function ejecutarLecturaSheets() {
       batchInicioAbsoluto = null;
     }
 
+    // ===== Batch separado de errores de lectura (con reintentos) =====
+    // Corre despues de todos los batches normales: cada sheet que fallo se reintenta
+    // ERRORES_REINTENTOS veces; si persiste, su fila de error se escribe como 'not valid'
+    // (trazabilidad) sin invalidar la fila vigente anterior del convenio.
+    if (erroresPendientes.length > 0) {
+      print(`🔁 Batch de errores: ${erroresPendientes.length} sheet(s) con error de lectura — ${ERRORES_REINTENTOS} reintentos cada uno...`);
+      const datosBatchErrores = [];
+      let recuperados = 0;
+      let erroresPersistentes = 0;
+      for (const pend of erroresPendientes) {
+        watchdogMarcarProgreso();
+        let datosOk = null;
+        let ultimoError = pend.datos || null;
+        for (let intento = 1; intento <= ERRORES_REINTENTOS; intento++) {
+          try {
+            print(`   🔁 #${pend.idxAbsoluto} reintento ${intento}/${ERRORES_REINTENTOS}: ${pend.nombre}`);
+            const [datosListaR] = await extraerDatosInforme(pend.sheetId, null, pend.carpeta, pend.nombre, true);
+            const erroresR = datosListaR.filter(d => d.tiene_error);
+            if (erroresR.length > 0) {
+              ultimoError = erroresR[0];
+              if (intento < ERRORES_REINTENTOS) await sleep(RETRY_DELAY_FIJO_MS);
+              continue;
+            }
+            datosOk = datosListaR;
+            break;
+          } catch (e) {
+            if (intento < ERRORES_REINTENTOS) await sleep(RETRY_DELAY_FIJO_MS);
+          }
+        }
+        if (datosOk) {
+          recuperados++;
+          print(`   ✅ #${pend.idxAbsoluto} recuperado tras reintento (${datosOk.length} registro(s))`);
+          for (const datos of datosOk) {
+            todosLosDatos.push(datos);
+            datosBatchErrores.push(datos);
+          }
+        } else {
+          erroresPersistentes++;
+          print(`   ❌ #${pend.idxAbsoluto} sigue con error tras ${ERRORES_REINTENTOS} reintentos: ${String((ultimoError || {}).mensaje_error || '').slice(0, 120)}`);
+          if (ultimoError) {
+            todosLosDatos.push(ultimoError);
+            datosBatchErrores.push(ultimoError);
+          }
+        }
+      }
+      if (datosBatchErrores.length > 0) {
+        print(`🔄 Guardando batch de errores (${datosBatchErrores.length} registros: ${recuperados} sheet(s) recuperados, ${erroresPersistentes} con error persistente)...`);
+        const agregadosErrores = await agregarDatosAMaestro(maestroId, datosBatchErrores);
+        totalAgregadosBatches += agregadosErrores;
+        print(`   ✅ Batch de errores: ${agregadosErrores} registros agregados (los persistentes quedan 'not valid', la fila previa vigente se mantiene)`);
+      } else if (recuperados > 0) {
+        print(`ℹ️ Batch de errores: sheet(s) recuperados sin registros por escribir`);
+      }
+      if (erroresPersistentes === 0) registrarExito();
+    }
+
     await asegurarUnicidadFilasValidas(maestroId);
 
     const errores = todosLosDatos.filter(d => d.tiene_error).length;
@@ -3225,7 +3326,7 @@ async function ejecutarLecturaSheets() {
     const pendientes = todosLosDatos.filter(d => !d.tiene_datos_encuesta && !d.esta_enviado && !d.tiene_error).length;
 
     print(`✅ Lectura completada: ${todosLosDatos.length} registros`);
-    print(`   📨 Enviados: ${enviados} | ✏️ Llenados: ${llenados} | ⏳ Pendientes: ${pendientes}` + (errores > 0 ? ` | ❌ Errores: ${errores}` : ''));
+    print(`   📨 Enviados: ${enviados} | ✏️ Llenados: ${llenados} | ⏳ Pendientes: ${pendientes}` + (errores > 0 ? ` | ❌ Errores persistentes (filas inválidas): ${errores}` : ''));
     print(`   📦 Batches: ${batchContador} | Total agregados: ${totalAgregadosBatches}` + (saltadosPorRegion > 0 ? ` | ⏭️ Saltados por región: ${saltadosPorRegion}` : ''));
   } catch (e) {
     print(`❌ Error: ${e.message}`);
