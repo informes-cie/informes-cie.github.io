@@ -140,7 +140,7 @@ body { margin: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
 // CONFIGURACION GLOBAL
 // =============================================================================
 const GOOGLE_CLIENT_ID = "950842522264-drkmot5s3h7t8718b9trvac05dv3qu83.apps.googleusercontent.com";
-const BUILD_TIMESTAMP = "2026-11-30T12:00:00-03:00";
+const BUILD_TIMESTAMP = "2026-12-14T13:54:22-03:00";
 
 const SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
@@ -256,6 +256,7 @@ const appState = {
   hojaMaestra: null,
   batchEnCurso: false,
   batchPausado: false,
+  pausaRed: false, // pausa automática por error de red reiterado (no corta el ciclo de sheets)
   reanudarEsperado: false,
   errorFatal: false,
   regionesDisponibles: [],
@@ -749,6 +750,13 @@ const LLAMADAS_POR_BATCH = 4;
 const UMBRAL_FALLOS_CONSECUTIVOS = 3;
 let fallosConsecutivos = 0;
 
+// Pausa por error de red: antes de alarmar por fallos reiterados (fallos consecutivos o
+// watchdog), la corrida se pausa y reanuda sola una vez por cada espera de esta lista; un corte
+// de red suele recuperarse solo al rato. La alarma suena recién cuando no quedan ciclos.
+const PAUSA_RED_CICLOS_MS = [60 * 1000, 3 * 60 * 1000, 5 * 60 * 1000];
+let ciclosPausaRed = 0;
+const pausaRedState = { inicioMs: 0, duracionMs: 0, detenida: false };
+
 // Autoreparación: tras 3 fallos de renovación + pausa, seguir intentando en background
 const AUTOREPARACION_INTERVALO_MS = 5 * 60 * 1000;
 const AUTOREPARACION_DURACION_MS = 30 * 60 * 1000;
@@ -804,6 +812,7 @@ async function apiFetch(url, init = {}, opts = {}) {
 
   while (attempt <= RETRY_MAX_REINTENTOS) {
     await esperarReanudacion();
+    await esperarPausaRed();
     if (enforceDelay) await esperarDelayApi(true);
 
     let token;
@@ -999,6 +1008,8 @@ function detenerAlarmaError() {
 function registrarFalloConsecutivo() {
   fallosConsecutivos++;
   if (fallosConsecutivos >= UMBRAL_FALLOS_CONSECUTIVOS) {
+    // Antes de alarmar: pausar y reanudar la corrida mientras queden ciclos (corte de red)
+    if (iniciarPausaRed(`${fallosConsecutivos} fallos consecutivos`)) return;
     iniciarAlarmaError();
     print(`🚨 ${fallosConsecutivos} fallos consecutivos: alarma activada. Revise conexión/token y pulse "Reconectar".`);
   } else {
@@ -1010,8 +1021,80 @@ function registrarExito() {
   if (fallosConsecutivos > 0) {
     print(`✅ Recuperado tras ${fallosConsecutivos} fallo(s) consecutivo(s).`);
   }
+  if (ciclosPausaRed > 0) {
+    print(`✅ Progreso tras ${ciclosPausaRed} pausa(s) por error de red: el conteo de pausas parte de cero.`);
+  }
   fallosConsecutivos = 0;
+  ciclosPausaRed = 0;
   if (alarmState.active) detenerAlarmaError();
+}
+
+// =============================================================================
+// PAUSA POR ERROR DE RED (pausa y reanuda la corrida antes de alarmar)
+// =============================================================================
+// La pausa es una barrera en apiFetch, igual que cuando se aprieta Pausar durante un error:
+// mientras appState.pausaRed está activo no sale ninguna llamada y la corrida retoma donde
+// estaba. A diferencia de batchPausado, no rompe el ciclo de sheets ni exige reanudación manual.
+function refrescarBotonPausa() {
+  if (appState.batchPausado) btnPausarBatch.textContent = '▶️ Reanudar';
+  else if (appState.pausaRed) btnPausarBatch.textContent = `⏸️ Pausa por red (ciclo ${ciclosPausaRed}/${PAUSA_RED_CICLOS_MS.length})…`;
+  else btnPausarBatch.textContent = '⏸️ Pausar';
+}
+
+// Pide una pausa consumiendo un ciclo. Devuelve false si no quedan ciclos (toca alarmar).
+function iniciarPausaRed(origen) {
+  if (!appState.batchEnCurso || appState.errorFatal) return false;
+  if (appState.pausaRed) return true;
+  if (ciclosPausaRed >= PAUSA_RED_CICLOS_MS.length) {
+    if (!alarmState.active) {
+      print(`🚨 ${PAUSA_RED_CICLOS_MS.length} pausas por error de red agotadas sin recuperación: se activa la alarma.`);
+    }
+    return false;
+  }
+  pausaRedState.inicioMs = Date.now();
+  pausaRedState.duracionMs = PAUSA_RED_CICLOS_MS[ciclosPausaRed];
+  pausaRedState.detenida = false;
+  ciclosPausaRed++;
+  appState.pausaRed = true;
+  print(`⏸️ Error de red reiterado (${origen}). Pausa ${ciclosPausaRed}/${PAUSA_RED_CICLOS_MS.length}: la corrida se detendrá ${pausaRedState.duracionMs / 60000} min por si la red se recupera sola.`);
+  refrescarBotonPausa();
+  return true;
+}
+
+// Barrera de apiFetch: detiene el proceso hasta que venza la pausa en curso. La espera cuenta
+// desde que el proceso se detiene realmente, porque al pedirse la pausa puede haber una llamada
+// en curso que tarda hasta 90s más en fallar.
+async function esperarPausaRed() {
+  if (!appState.pausaRed) return;
+  if (pausaRedState.detenida) {
+    // Otra llamada ya está detenida en la barrera: esperar a que ella reanude.
+    while (appState.pausaRed) await sleep(1000);
+    return;
+  }
+  pausaRedState.detenida = true;
+  print(`   ⏸️ Proceso detenido: reanudará en ${pausaRedState.duracionMs / 60000} min.`);
+  const ciclo = ciclosPausaRed;
+  await sleep(pausaRedState.duracionMs);
+  if (appState.pausaRed && ciclosPausaRed === ciclo) reanudarPausaRed();
+}
+
+// Reanudación: la corrida continúa y los contadores de detección parten de cero.
+function reanudarPausaRed() {
+  if (!appState.pausaRed) return;
+  appState.pausaRed = false;
+  pausaRedState.detenida = false;
+  fallosConsecutivos = 0;
+  if (appState.batchEnCurso) watchdogMarcarProgreso();
+  print(`▶️ Reanudando tras pausa por red (ciclo ${ciclosPausaRed}/${PAUSA_RED_CICLOS_MS.length}).`);
+  refrescarBotonPausa();
+}
+
+// Fin de corrida o inicio de una nueva: olvida cualquier pausa pendiente.
+function limpiarPausaRed() {
+  appState.pausaRed = false;
+  pausaRedState.detenida = false;
+  ciclosPausaRed = 0;
+  refrescarBotonPausa();
 }
 
 // =============================================================================
@@ -1029,11 +1112,26 @@ function watchdogTick() {
   if (!appState.batchEnCurso || appState.batchPausado || appState.errorFatal) return;
   if (!watchdogState.lastProgresoMs) return;
   marcarCorridaActiva(); // mantiene fresco el flag para auto-reanudación tras recarga
+  if (appState.pausaRed) {
+    // El tiempo de pausa no cuenta como estancamiento. Si tras pedirse la pausa el proceso no
+    // llegó a detenerse en la barrera dentro de un umbral completo, la pausa no está surtiendo
+    // efecto: el ciclo cuenta como fallido y se reanuda (así la alarma termina sonando).
+    if (!pausaRedState.detenida && Date.now() - pausaRedState.inicioMs >= WATCHDOG_UMBRAL_MS) {
+      print('⚠️ Pausa por red sin efecto: el proceso no llegó a detenerse. Se reanuda y el ciclo cuenta como fallido.');
+      reanudarPausaRed();
+    }
+    return;
+  }
   const estancadoMs = Date.now() - watchdogState.lastProgresoMs;
   if (estancadoMs < WATCHDOG_UMBRAL_MS) return;
   const min = Math.round(estancadoMs / 60000);
-  print(`🚨 Watchdog: sin progreso hace ${min} min con corrida activa. Posible cuelgue de red/token.`);
   console.warn('Watchdog: estancamiento detectado', { estancadoMs });
+  // Antes de alarmar: pausar y reanudar la corrida mientras queden ciclos (corte de red)
+  if (iniciarPausaRed(`watchdog: ${min} min sin progreso`)) {
+    watchdogMarcarProgreso();
+    return;
+  }
+  print(`🚨 Watchdog: sin progreso hace ${min} min con corrida activa. Posible cuelgue de red/token.`);
   iniciarAlarmaError();
   watchdogMarcarProgreso();
 }
@@ -2779,6 +2877,7 @@ async function procesarIniciadosLegacy() {
   appState.batchEnCurso = true;
   appState.batchPausado = false;
   fallosConsecutivos = 0;
+  limpiarPausaRed();
   detenerAlarmaError();
   iniciarWatchdog();
 
@@ -2936,6 +3035,7 @@ async function procesarIniciadosLegacy() {
     btnReconectar.disabled = false;
   } finally {
     detenerWatchdog();
+    limpiarPausaRed();
     if (!appState.errorFatal) {
       appState.batchEnCurso = false;
       appState.batchPausado = false;
@@ -3108,12 +3208,13 @@ async function ejecutarLecturaSheets() {
   btnReconectar.style.display = 'none';
   appState.errorFatal = false;
   fallosConsecutivos = 0;
+  limpiarPausaRed();
   detenerAlarmaError();
   iniciarWatchdog();
   marcarCorridaActiva();
   await adquirirWakeLock();
   iniciarKeepAlive();
-  print('🤖 Modo desatendido activo: renovación proactiva de token + Wake Lock + autoreparación habilitados.');
+  print('🤖 Modo desatendido activo: renovación proactiva de token + Wake Lock + autoreparación + pausa automática por error de red habilitados.');
 
   try {
     const batchSize = Math.max(1, parseInt(intBatchSize.value, 10) || 100);
@@ -3346,6 +3447,7 @@ async function ejecutarLecturaSheets() {
     }
   } finally {
     detenerWatchdog();
+    limpiarPausaRed();
     if (!appState.errorFatal) {
       appState.batchEnCurso = false;
       appState.batchPausado = false;
@@ -3368,11 +3470,10 @@ async function ejecutarLecturaSheets() {
 
 btnPausarBatch.addEventListener('click', () => {
   appState.batchPausado = !appState.batchPausado;
+  refrescarBotonPausa();
   if (appState.batchPausado) {
-    btnPausarBatch.textContent = '▶️ Reanudar';
     print('⏸️ Pausa solicitada. Terminará el batch en curso y se detendrá.');
   } else {
-    btnPausarBatch.textContent = '⏸️ Pausar';
     print('▶️ Reanudación solicitada.');
   }
 });
